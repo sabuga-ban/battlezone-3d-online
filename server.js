@@ -1,72 +1,221 @@
+// Fire Max - servidor online de partidas (Battle Royale, 1v1, Contra Squad)
+// Node.js + ws. Autoritativo no servidor: dano, zona, loot, vitória e recompensa.
+'use strict';
 const http = require('http');
-const fs = require('fs');
-const path = require('path');
 const { WebSocketServer } = require('ws');
+const { randomUUID } = require('crypto');
 
-const PORT = Number(process.env.PORT || 8080);
-const ROOT = __dirname;
-const rooms = new Map();
-let nextId = 1;
+const PORT = process.env.PORT || 10000;
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
+const SERVER_SECRET = process.env.FM_SERVER_SECRET;
 
-function send(ws, obj){ if(ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj)); }
-function broadcast(room, obj){ for(const p of room.players.values()) send(p.ws,obj); }
-function cleanName(v){ return String(v||'Operador').replace(/[^\wÀ-ÿ _-]/g,'').trim().slice(0,16) || 'Operador'; }
-function cleanRoom(v){ return String(v||'PUBLIC').replace(/[^A-Za-z0-9_-]/g,'').slice(0,12).toUpperCase() || 'PUBLIC'; }
-function finite(n,d=0){ return Number.isFinite(Number(n)) ? Number(n) : d; }
-function clamp(n,a,b){ return Math.max(a,Math.min(b,n)); }
+if (!SUPABASE_URL || !SUPABASE_ANON_KEY || !SERVER_SECRET) {
+  console.error('Faltam variáveis de ambiente: SUPABASE_URL, SUPABASE_ANON_KEY, FM_SERVER_SECRET');
+  process.exit(1);
+}
 
-const server = http.createServer((req,res)=>{
-  let u;
-  try{ u = new URL(req.url, `http://${req.headers.host||'localhost'}`); }catch{ res.writeHead(400); return res.end('Bad request'); }
-  if(u.pathname === '/health'){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({ok:true,rooms:rooms.size}));}
-  let file = u.pathname === '/' ? '/index.html' : u.pathname;
-  file = path.normalize(file).replace(/^([.][.][\\/])+/, '');
-  const full = path.join(ROOT,file);
-  if(!full.startsWith(ROOT) || !fs.existsSync(full) || fs.statSync(full).isDirectory()){res.writeHead(404);return res.end('Not found');}
-  const ext=path.extname(full);const types={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8'};
-  res.writeHead(200,{'Content-Type':types[ext]||'application/octet-stream','Cache-Control':'no-store'});fs.createReadStream(full).pipe(res);
+async function rpc(name, args) {
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${name}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      apikey: SUPABASE_ANON_KEY,
+      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+    },
+    body: JSON.stringify(args),
+  });
+  if (!r.ok) throw new Error(`rpc ${name} falhou: ${r.status} ${await r.text()}`);
+  return r.json();
+}
+
+// ---- Config de modos ----
+const MODES = {
+  br:    { minPlayers: 1, maxPlayers: 20, fillWithBots: true,  zone: true  },
+  '1v1': { minPlayers: 2, maxPlayers: 2,  fillWithBots: true,  zone: false },
+  cs:    { minPlayers: 2, maxPlayers: 10, fillWithBots: true,  zone: false }, // Contra Squad
+};
+
+const TICK_MS = 50; // 20hz
+const HP_MAX = 100;
+const WEAPON_DPS = { default: 28 };
+
+class Room {
+  constructor(mode) {
+    this.id = randomUUID();
+    this.mode = mode;
+    this.players = new Map(); // ws -> playerState
+    this.startedAt = Date.now();
+    this.zoneRadius = mode === 'br' ? 1000 : null;
+    this.ended = false;
+    this.tickTimer = setInterval(() => this.tick(), TICK_MS);
+    this.zoneTimer = this.zoneRadius ? setInterval(() => this.shrinkZone(), 8000) : null;
+  }
+
+  addPlayer(ws, info) {
+    const state = {
+      ws, userId: info.userId, nick: info.nick || 'Jogador',
+      x: (Math.random() - 0.5) * 100, y: 0, z: (Math.random() - 0.5) * 100,
+      hp: HP_MAX, kills: 0, damageDealt: 0, headshots: 0, alive: true,
+      isBot: !!info.isBot, lastInput: Date.now(), session: null,
+    };
+    this.players.set(ws, state);
+    return state;
+  }
+
+  fillWithBots() {
+    const cfg = MODES[this.mode];
+    const humanCount = [...this.players.values()].filter(p => !p.isBot).length;
+    const target = cfg.minPlayers;
+    while (this.players.size < target) {
+      const bot = { send() {}, isBotSocket: true };
+      this.addPlayer(bot, { userId: `bot-${randomUUID()}`, nick: `Bot${this.players.size + 1}`, isBot: true });
+    }
+  }
+
+  shrinkZone() {
+    if (this.ended) return;
+    this.zoneRadius = Math.max(20, this.zoneRadius * 0.82);
+    this.broadcast({ t: 'zone', r: this.zoneRadius });
+  }
+
+  // Dano só é aplicado aqui, nunca confiando em "já morri" vindo do cliente.
+  applyDamage(attacker, target, rawAmount, headshot) {
+    if (!attacker.alive || !target.alive) return;
+    const dist = Math.hypot(attacker.x - target.x, attacker.y - target.y, attacker.z - target.z);
+    if (dist > 120) return; // fora de alcance plausível: ignora (anti-cheat básico)
+    const amount = Math.min(Math.max(rawAmount, 1), 60) * (headshot ? 1.8 : 1); // cap servidor
+    target.hp = Math.max(0, target.hp - amount);
+    attacker.damageDealt += amount;
+    if (headshot) attacker.headshots++;
+    this.broadcast({ t: 'hit', from: attacker.userId, to: target.userId, hp: target.hp });
+    if (target.hp <= 0 && target.alive) {
+      target.alive = false;
+      attacker.kills++;
+      this.broadcast({ t: 'death', who: target.userId, by: attacker.userId });
+      this.checkEnd();
+    }
+  }
+
+  checkEnd() {
+    const alive = [...this.players.values()].filter(p => p.alive);
+    if (alive.length <= 1 && this.players.size > 1) this.endMatch(alive[0] || null);
+  }
+
+  tick() {
+    if (this.ended) return;
+    if (this.zoneRadius != null) {
+      for (const p of this.players.values()) {
+        if (!p.alive) continue;
+        const d = Math.hypot(p.x, p.z);
+        if (d > this.zoneRadius) this.applyDamage({ userId: 'zona', alive: true, x: p.x, y: p.y, z: p.z, damageDealt: 0, headshots: 0, kills: 0 }, p, 2, false);
+      }
+    }
+    // Hora limite de segurança: 25min
+    if (Date.now() - this.startedAt > 25 * 60 * 1000) this.endMatch(null);
+  }
+
+  async endMatch(winner) {
+    if (this.ended) return;
+    this.ended = true;
+    clearInterval(this.tickTimer);
+    if (this.zoneTimer) clearInterval(this.zoneTimer);
+    const total = this.players.size;
+    let placement = total;
+    const ranked = [...this.players.values()].sort((a, b) => (b.alive ? 1 : 0) - (a.alive ? 1 : 0));
+    for (const [state] of [...this.players.values()].map((s, i) => [s, i])) {
+      if (state.isBot || !state.session) continue;
+      const won = winner && winner.userId === state.userId;
+      const place = state.alive ? 1 : ranked.indexOf(state) + 1;
+      try {
+        await rpc('fm_server_result', {
+          p_secret: SERVER_SECRET, p_user: state.userId, p_session: state.session,
+          p_mode: this.mode, p_placement: place, p_won: !!won,
+          p_kills: state.kills, p_damage: Math.round(state.damageDealt),
+          p_headshots: state.headshots, p_total: total,
+        });
+      } catch (e) { console.error('fm_server_result falhou', e.message); }
+    }
+    this.broadcast({ t: 'end', winner: winner ? winner.userId : null });
+  }
+
+  broadcast(msg) {
+    const data = JSON.stringify(msg);
+    for (const p of this.players.values()) {
+      if (p.ws && p.ws.readyState === 1) p.ws.send(data);
+    }
+  }
+}
+
+const rooms = new Map(); // mode -> array of open rooms
+function findOrCreateRoom(mode) {
+  const cfg = MODES[mode];
+  if (!cfg) throw new Error('modo inválido');
+  let list = rooms.get(mode) || [];
+  let room = list.find(r => !r.ended && r.players.size < cfg.maxPlayers);
+  if (!room) {
+    room = new Room(mode);
+    list.push(room);
+    rooms.set(mode, list);
+    if (cfg.fillWithBots) setTimeout(() => room.fillWithBots(), 8000); // espera jogadores reais antes de completar com bots
+  }
+  return room;
+}
+
+const server = http.createServer((req, res) => {
+  if (req.url === '/healthz') { res.writeHead(200); return res.end('ok'); }
+  res.writeHead(200); res.end('Fire Max server online');
 });
 
-const wss = new WebSocketServer({server});
-function snapshot(room){return [...room.players.values()].map(p=>({id:p.id,name:p.name,x:p.x,z:p.z,yaw:p.yaw,hp:p.hp,variant:p.variant}));}
-function removePlayer(ws){
-  const p=ws.player;if(!p)return;const room=rooms.get(p.room);if(room){room.players.delete(p.id);broadcast(room,{type:'snapshot',players:snapshot(room)});if(room.players.size===0)rooms.delete(p.room);}ws.player=null;
-}
-function raySphere(origin,dir,center,radius){
-  const ox=origin.x-center.x, oy=origin.y-1.0, oz=origin.z-center.z;
-  const b=2*(ox*dir.x+oy*dir.y+oz*dir.z), c=ox*ox+oy*oy+oz*oz-radius*radius, disc=b*b-4*c;
-  if(disc<0)return Infinity;const t=(-b-Math.sqrt(disc))/2;return t>=0?t:Infinity;
-}
+// ping periódico pra manter o plano free acordado (Render free dorme sem tráfego HTTP)
+setInterval(() => { http.get(`http://127.0.0.1:${PORT}/healthz`).on('error', () => {}); }, 4 * 60 * 1000);
 
-wss.on('connection',ws=>{
-  ws.on('message',raw=>{
-    let m;try{m=JSON.parse(raw.toString())}catch{return;}
-    if(m.type==='join'){
-      if(ws.player) return;
-      const roomId=cleanRoom(m.room);let room=rooms.get(roomId);
-      if(!room){room={players:new Map()};rooms.set(roomId,room)}
-      if(room.players.size>=8){send(ws,{type:'error',message:'Sala cheia (máximo 8 jogadores).'});return;}
-      const id='p'+(nextId++);const p={ws,id,room:roomId,name:cleanName(m.name),x:0,z:8,yaw:0,pitch:0,hp:100,lastShot:0,variant:clamp(Math.floor(finite(m.variant,0)),0,4)};
-      room.players.set(id,p);ws.player=p;
-      send(ws,{type:'welcome',id,room:roomId,count:room.players.size});broadcast(room,{type:'snapshot',players:snapshot(room)});return;
-    }
-    const p=ws.player;if(!p)return;const room=rooms.get(p.room);if(!room)return;
-    if(m.type==='state'){
-      p.x=clamp(finite(m.x,p.x),-112,112);p.z=clamp(finite(m.z,p.z),-112,112);p.yaw=finite(m.yaw,p.yaw);p.pitch=clamp(finite(m.pitch,p.pitch),-1.5,1.5);return;
-    }
-    if(m.type==='shoot'){
-      const now=Date.now();if(now-p.lastShot<70)return;p.lastShot=now;
-      const o=m.origin||{},d=m.dir||{};let dx=finite(d.x),dy=finite(d.y),dz=finite(d.z);const len=Math.hypot(dx,dy,dz)||1;dx/=len;dy/=len;dz/=len;
-      // Prevent clients from shooting from arbitrary distant coordinates.
-      const ox=finite(o.x,p.x),oy=finite(o.y,1.65),oz=finite(o.z,p.z);if(Math.hypot(ox-p.x,oz-p.z)>3)return;
-      let best=null,bestT=Infinity;
-      for(const q of room.players.values()){
-        if(q.id===p.id||q.hp<=0)continue;const t=raySphere({x:ox,y:oy,z:oz},{x:dx,y:dy,z:dz},{x:q.x,y:0,z:q.z},.65);if(t<bestT&&t<140){best=q;bestT=t;}
+const wss = new WebSocketServer({ server });
+
+wss.on('connection', (ws) => {
+  let room = null, me = null;
+
+  ws.on('message', async (raw) => {
+    let msg; try { msg = JSON.parse(raw); } catch { return; }
+
+    if (msg.t === 'join') {
+      try {
+        // Valida o usuário/sessão no Supabase antes de deixar entrar na sala.
+        const sessionId = await rpc('fm_server_session', { p_secret: SERVER_SECRET, p_user: msg.userId, p_mode: msg.mode });
+        room = findOrCreateRoom(msg.mode);
+        me = room.addPlayer(ws, { userId: msg.userId, nick: msg.nick, isBot: false });
+        me.session = sessionId;
+        ws.send(JSON.stringify({ t: 'joined', roomId: room.id, you: msg.userId }));
+      } catch (e) {
+        ws.send(JSON.stringify({ t: 'error', msg: 'não autorizado' }));
+        ws.close();
       }
-      if(best){best.hp=Math.max(0,best.hp-34);broadcast(room,{type:'hit',targetId:best.id,hp:best.hp,killerId:p.id,damage:34});if(best.hp<=0){broadcast(room,{type:'kill',killerId:p.id,targetId:best.id});setTimeout(()=>{if(best.hp<=0&&room.players.has(best.id)){best.hp=100;best.x=clamp((Math.random()-.5)*180,-100,100);best.z=clamp((Math.random()-.5)*180,-100,100);broadcast(room,{type:'snapshot',players:snapshot(room)});}},1800)}}
+      return;
+    }
+    if (!room || !me) return;
+
+    if (msg.t === 'pos') {
+      // sincroniza posição (sem confiar em velocidade absurda)
+      const dt = (Date.now() - me.lastInput) / 1000 || 0.05;
+      const dist = Math.hypot((msg.x ?? me.x) - me.x, (msg.z ?? me.z) - me.z);
+      const maxDist = 20 * dt; // limite de velocidade plausível
+      if (dist <= maxDist + 2) { me.x = msg.x; me.y = msg.y; me.z = msg.z; }
+      me.lastInput = Date.now();
+      room.broadcast({ t: 'pos', id: me.userId, x: me.x, y: me.y, z: me.z });
+    } else if (msg.t === 'shot') {
+      const target = [...room.players.values()].find(p => p.userId === msg.targetId);
+      if (target) room.applyDamage(me, target, WEAPON_DPS.default, !!msg.headshot);
     }
   });
-  ws.on('close',()=>removePlayer(ws));ws.on('error',()=>removePlayer(ws));
+
+  ws.on('close', () => {
+    if (room && me) {
+      me.alive = false;
+      room.players.delete(ws);
+      room.broadcast({ t: 'leave', id: me.userId });
+      room.checkEnd();
+    }
+  });
 });
-setInterval(()=>{for(const room of rooms.values())broadcast(room,{type:'snapshot',players:snapshot(room)})},50);
-server.listen(PORT,()=>console.log(`BattleZone 3D Online: http://localhost:${PORT}`));
+
+server.listen(PORT, () => console.log(`Fire Max server ouvindo na porta ${PORT}`));
