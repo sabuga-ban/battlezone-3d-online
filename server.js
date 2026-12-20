@@ -1,221 +1,332 @@
-// Fire Max - servidor online de partidas (Battle Royale, 1v1, Contra Squad)
-// Node.js + ws. Autoritativo no servidor: dano, zona, loot, vitória e recompensa.
+// Fire Max - servidor online (Node + ws)
+// Etapa A: Battle Royale (salas publicas) + fila 1v1.
+// O jogo e o "dono" da fisica; o servidor valida login/ban, calcula o DANO,
+// decide quem morreu, quem pegou o item primeiro e repassa tudo aos outros.
 'use strict';
 const http = require('http');
 const { WebSocketServer } = require('ws');
-const { randomUUID } = require('crypto');
 
-const PORT = process.env.PORT || 10000;
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
-const SERVER_SECRET = process.env.FM_SERVER_SECRET;
+// ---------- armas (espelho da tabela WP do jogo) ----------
+const WP = [
+  { n: 'UMP',      dmg: 14,  hd: 21,  pel: 1, rate: 0.09,  range: 35 },
+  { n: 'DESERT',   dmg: 55,  hd: 200, pel: 1, rate: 0.38,  range: 45 },
+  { n: 'SHOTGUN',  dmg: 9,   hd: 50,  pel: 8, rate: 0.85,  range: 16 },
+  { n: 'MP40',     dmg: 13,  hd: 20,  pel: 1, rate: 0.075, range: 30 },
+  { n: 'AWM',      dmg: 110, hd: 200, pel: 1, rate: 1.4,   range: 90 },
+  { n: 'XM8',      dmg: 17,  hd: 26,  pel: 1, rate: 0.085, range: 45 },
+  { n: 'MP5',      dmg: 12,  hd: 19,  pel: 1, rate: 0.068, range: 28 },
+  { n: 'CARAPINA', dmg: 34,  hd: 80,  pel: 1, rate: 0.22,  range: 55 },
+  { n: 'AC80',     dmg: 95,  hd: 200, pel: 1, rate: 1.1,   range: 100 },
+];
 
-if (!SUPABASE_URL || !SUPABASE_ANON_KEY || !SERVER_SECRET) {
-  console.error('Faltam variáveis de ambiente: SUPABASE_URL, SUPABASE_ANON_KEY, FM_SERVER_SECRET');
-  process.exit(1);
-}
+const HP_MAX = 200;
+const BR_MAX = 20;
+const VER = ['azul', 'amarelo', 'dourado'];
+const num = (v, lo, hi, d = 0) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d);
+const int = (v, lo, hi, d = 0) => Math.round(num(+v, lo, hi, d));
+const send = (ws, o) => { if (ws && ws.readyState === 1) { try { ws.send(JSON.stringify(o)); } catch (e) { /* socket caiu */ } } };
 
-async function rpc(name, args) {
-  const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${name}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      apikey: SUPABASE_ANON_KEY,
-      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+// ---------- dependencias reais (Supabase) ----------
+function realDeps(env) {
+  const { SUPABASE_URL, SUPABASE_ANON_KEY, FM_SERVER_SECRET } = env;
+  const rpc = async (name, args) => {
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${name}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${SUPABASE_ANON_KEY}` },
+      body: JSON.stringify(args),
+    });
+    if (!r.ok) throw new Error(`rpc ${name}: ${r.status} ${await r.text()}`);
+    return r.json();
+  };
+  return {
+    // confere o token do jogador no Supabase Auth e devolve o id dele
+    async verify(token) {
+      if (typeof token !== 'string' || token.length < 20 || token.length > 4000) return null;
+      const r = await fetch(`${SUPABASE_URL}/auth/v1/user`, { headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${token}` } });
+      if (!r.ok) return null;
+      const u = await r.json();
+      return u && u.id ? { id: u.id } : null;
     },
-    body: JSON.stringify(args),
-  });
-  if (!r.ok) throw new Error(`rpc ${name} falhou: ${r.status} ${await r.text()}`);
-  return r.json();
+    // perfil confiavel (apelido, selo, ban) vindo do banco
+    profile: (userId) => rpc('fm_server_profile', { p_secret: FM_SERVER_SECRET, p_user: userId }),
+  };
 }
 
-// ---- Config de modos ----
-const MODES = {
-  br:    { minPlayers: 1, maxPlayers: 20, fillWithBots: true,  zone: true  },
-  '1v1': { minPlayers: 2, maxPlayers: 2,  fillWithBots: true,  zone: false },
-  cs:    { minPlayers: 2, maxPlayers: 10, fillWithBots: true,  zone: false }, // Contra Squad
-};
+// ---------- servidor ----------
+function createServer(deps, opts = {}) {
+  const O = Object.assign({ countdownMs: 20000, fullCountdownMs: 3000, joinTimeoutMs: 10000, msgPerSec: 150 }, opts);
+  let nextId = 1;           // ids numericos dos jogadores
+  let nextPid = 1000000;    // ids de itens criados pelo servidor (nao colidem com os do mapa)
+  const rooms = new Set();
+  const q1 = [];            // fila 1v1: [{ws}]
 
-const TICK_MS = 50; // 20hz
-const HP_MAX = 100;
-const WEAPON_DPS = { default: 28 };
-
-class Room {
-  constructor(mode) {
-    this.id = randomUUID();
-    this.mode = mode;
-    this.players = new Map(); // ws -> playerState
-    this.startedAt = Date.now();
-    this.zoneRadius = mode === 'br' ? 1000 : null;
-    this.ended = false;
-    this.tickTimer = setInterval(() => this.tick(), TICK_MS);
-    this.zoneTimer = this.zoneRadius ? setInterval(() => this.shrinkZone(), 8000) : null;
-  }
-
-  addPlayer(ws, info) {
-    const state = {
-      ws, userId: info.userId, nick: info.nick || 'Jogador',
-      x: (Math.random() - 0.5) * 100, y: 0, z: (Math.random() - 0.5) * 100,
-      hp: HP_MAX, kills: 0, damageDealt: 0, headshots: 0, alive: true,
-      isBot: !!info.isBot, lastInput: Date.now(), session: null,
-    };
-    this.players.set(ws, state);
-    return state;
-  }
-
-  fillWithBots() {
-    const cfg = MODES[this.mode];
-    const humanCount = [...this.players.values()].filter(p => !p.isBot).length;
-    const target = cfg.minPlayers;
-    while (this.players.size < target) {
-      const bot = { send() {}, isBotSocket: true };
-      this.addPlayer(bot, { userId: `bot-${randomUUID()}`, nick: `Bot${this.players.size + 1}`, isBot: true });
+  // ===== Battle Royale =====
+  class Room {
+    constructor() {
+      this.phase = 'lobby'; this.players = new Map(); this.taken = new Set();
+      this.crates = new Map(); this.cdTimer = null; this.cdEnd = 0; this.seed = 0;
     }
-  }
+    humans() { return [...this.players.values()]; }
+    broadcast(o, except) { for (const p of this.players.values()) if (p !== except) send(p.ws, o); }
+    all(o) { this.broadcast(o, null); }
 
-  shrinkZone() {
-    if (this.ended) return;
-    this.zoneRadius = Math.max(20, this.zoneRadius * 0.82);
-    this.broadcast({ t: 'zone', r: this.zoneRadius });
-  }
-
-  // Dano só é aplicado aqui, nunca confiando em "já morri" vindo do cliente.
-  applyDamage(attacker, target, rawAmount, headshot) {
-    if (!attacker.alive || !target.alive) return;
-    const dist = Math.hypot(attacker.x - target.x, attacker.y - target.y, attacker.z - target.z);
-    if (dist > 120) return; // fora de alcance plausível: ignora (anti-cheat básico)
-    const amount = Math.min(Math.max(rawAmount, 1), 60) * (headshot ? 1.8 : 1); // cap servidor
-    target.hp = Math.max(0, target.hp - amount);
-    attacker.damageDealt += amount;
-    if (headshot) attacker.headshots++;
-    this.broadcast({ t: 'hit', from: attacker.userId, to: target.userId, hp: target.hp });
-    if (target.hp <= 0 && target.alive) {
-      target.alive = false;
-      attacker.kills++;
-      this.broadcast({ t: 'death', who: target.userId, by: attacker.userId });
-      this.checkEnd();
+    startCountdown(ms) {
+      clearTimeout(this.cdTimer);
+      this.cdEnd = Date.now() + ms;
+      this.all({ t: 'countdown', ms });
+      this.cdTimer = setTimeout(() => this.start(), ms);
     }
-  }
-
-  checkEnd() {
-    const alive = [...this.players.values()].filter(p => p.alive);
-    if (alive.length <= 1 && this.players.size > 1) this.endMatch(alive[0] || null);
-  }
-
-  tick() {
-    if (this.ended) return;
-    if (this.zoneRadius != null) {
-      for (const p of this.players.values()) {
-        if (!p.alive) continue;
-        const d = Math.hypot(p.x, p.z);
-        if (d > this.zoneRadius) this.applyDamage({ userId: 'zona', alive: true, x: p.x, y: p.y, z: p.z, damageDealt: 0, headshots: 0, kills: 0 }, p, 2, false);
+    start() {
+      if (this.phase !== 'lobby') return;
+      this.phase = 'play'; clearTimeout(this.cdTimer);
+      this.seed = 1 + Math.floor(Math.random() * 2147483000);
+      this.startedAt = Date.now();
+      this.all({ t: 'start', seed: this.seed });
+    }
+    add(p) {
+      this.players.set(p.id, p);
+      const n = this.players.size;
+      if (n >= 2 && this.phase === 'lobby') {
+        if (!this.cdTimer) this.startCountdown(O.countdownMs);
+        else if (n >= BR_MAX && this.cdEnd - Date.now() > O.fullCountdownMs) this.startCountdown(O.fullCountdownMs);
       }
     }
-    // Hora limite de segurança: 25min
-    if (Date.now() - this.startedAt > 25 * 60 * 1000) this.endMatch(null);
-  }
-
-  async endMatch(winner) {
-    if (this.ended) return;
-    this.ended = true;
-    clearInterval(this.tickTimer);
-    if (this.zoneTimer) clearInterval(this.zoneTimer);
-    const total = this.players.size;
-    let placement = total;
-    const ranked = [...this.players.values()].sort((a, b) => (b.alive ? 1 : 0) - (a.alive ? 1 : 0));
-    for (const [state] of [...this.players.values()].map((s, i) => [s, i])) {
-      if (state.isBot || !state.session) continue;
-      const won = winner && winner.userId === state.userId;
-      const place = state.alive ? 1 : ranked.indexOf(state) + 1;
-      try {
-        await rpc('fm_server_result', {
-          p_secret: SERVER_SECRET, p_user: state.userId, p_session: state.session,
-          p_mode: this.mode, p_placement: place, p_won: !!won,
-          p_kills: state.kills, p_damage: Math.round(state.damageDealt),
-          p_headshots: state.headshots, p_total: total,
-        });
-      } catch (e) { console.error('fm_server_result falhou', e.message); }
+    remove(p) {
+      if (!this.players.delete(p.id)) return;
+      if (p.alive && this.phase === 'play') { p.alive = false; }
+      this.broadcast({ t: 'left', id: p.id });
+      if (this.players.size === 0) { clearTimeout(this.cdTimer); rooms.delete(this); }
     }
-    this.broadcast({ t: 'end', winner: winner ? winner.userId : null });
-  }
 
-  broadcast(msg) {
-    const data = JSON.stringify(msg);
-    for (const p of this.players.values()) {
-      if (p.ws && p.ws.readyState === 1) p.ws.send(data);
+    // unico lugar onde alguem morre: o servidor decide quem recebe o abate
+    eliminate(victim, claimedBy) {
+      if (!victim.alive) return;
+      victim.alive = false;
+      let by = 0;
+      const ld = victim.lastDmg;
+      if (ld && Date.now() - ld.t < 20000 && this.players.has(ld.by) && ld.by !== victim.id) by = ld.by;
+      if (by) { const k = this.players.get(by); k.kills++; }
+      this.all({ t: 'kill', id: victim.id, by });
+    }
+
+    hit(att, m) {
+      if (this.phase !== 'play' || !att.alive) return;
+      const tgt = this.players.get(int(m.id, 0, 1e9));
+      const w = WP[int(m.w, -1, 99, -1)];
+      if (!tgt || tgt === att || !tgt.alive || !w) return;
+      const n = int(m.n, 0, 8), hn = int(m.hn, 0, 8);
+      if (n + hn < 1 || n + hn > w.pel) return;
+      const now = Date.now();
+      const key = `${tgt.id}:${m.w}`;
+      if (att.lastHit[key] && now - att.lastHit[key] < w.rate * 1000 * 0.6) return;   // cadencia impossivel
+      att.lastHit[key] = now;
+      const dist = Math.hypot(att.x - tgt.x, att.y - tgt.y, att.z - tgt.z);
+      if (dist > w.range * 1.5 + 12) return;                                          // longe demais pra essa arma
+      const raw = n * w.dmg + hn * w.hd;
+      const d = Math.max(1, Math.round(raw * (1 - 0.3 * (tgt.vest ? 1 : 0))));
+      tgt.hp = Math.max(0, tgt.hp - d);
+      tgt.lastDmg = { by: att.id, t: now };
+      att.damage += d; if (hn > 0) att.headshots += hn;
+      this.all({ t: 'dmg', id: tgt.id, d, hp: tgt.hp, by: att.id, hs: hn > 0 });
+      if (tgt.hp <= 0) this.eliminate(tgt, att.id);
+    }
+
+    loot(p, m) {
+      if (p.alive || p.crated || this.phase !== 'play') return;
+      p.crated = true;
+      const w = (Array.isArray(m.w) ? m.w : []).slice(0, 2).map((x) => ({ i: int(x && x.i, -1, 99, -1), am: int(x && x.am, 0, 999) }));
+      const res = (Array.isArray(m.res) ? m.res : []).slice(0, 8).map((x) => int(x, 0, 9999));
+      const pid = nextPid++;
+      this.crates.set(pid, { claimed: new Set() });
+      this.all({ t: 'crate', x: p.x, z: p.z, y: p.y, w, res, kit: int(m.kit, 0, 5), ice: int(m.ice, 0, 99), vest: m.vest ? 1 : 0, helm: m.helm ? 1 : 0, pid, by: p.id });
     }
   }
-}
 
-const rooms = new Map(); // mode -> array of open rooms
-function findOrCreateRoom(mode) {
-  const cfg = MODES[mode];
-  if (!cfg) throw new Error('modo inválido');
-  let list = rooms.get(mode) || [];
-  let room = list.find(r => !r.ended && r.players.size < cfg.maxPlayers);
-  if (!room) {
-    room = new Room(mode);
-    list.push(room);
-    rooms.set(mode, list);
-    if (cfg.fillWithBots) setTimeout(() => room.fillWithBots(), 8000); // espera jogadores reais antes de completar com bots
+  function findRoom() {
+    for (const r of rooms) if (r.phase === 'lobby' && r.players.size < BR_MAX) return r;
+    const r = new Room(); rooms.add(r); return r;
   }
-  return room;
-}
 
-const server = http.createServer((req, res) => {
-  if (req.url === '/healthz') { res.writeHead(200); return res.end('ok'); }
-  res.writeHead(200); res.end('Fire Max server online');
-});
+  const userConn = new Map();   // userId -> ws do BR (um jogo por conta)
 
-// ping periódico pra manter o plano free acordado (Render free dorme sem tráfego HTTP)
-setInterval(() => { http.get(`http://127.0.0.1:${PORT}/healthz`).on('error', () => {}); }, 4 * 60 * 1000);
+  async function joinBR(ws, m) {
+    const u = await deps.verify(m.token);
+    if (!u) { send(ws, { t: 'kicked' }); return ws.close(); }
+    const prof = await deps.profile(u.id);
+    if (!prof || prof.banned) { send(ws, { t: 'banned' }); return ws.close(); }
+    const old = userConn.get(u.id);
+    if (old && old !== ws) { send(old, { t: 'kicked' }); try { old.close(); } catch (e) { /* ok */ } }
+    userConn.set(u.id, ws);
+    const room = findRoom();
+    const skin = m.skin && typeof m.skin === 'object' && JSON.stringify(m.skin).length < 2000 ? m.skin : null;
+    const ver = VER.includes(prof.verified) ? prof.verified : null;
+    const p = { id: nextId++, ws, userId: u.id, pid: prof.player_id || null, nick: String(prof.nick || m.n || 'Jogador').slice(0, 20), skin, ver,
+      x: 0, y: 0, z: 0, hp: HP_MAX, alive: true, kills: 0, damage: 0, headshots: 0, vest: 0, helm: 0, lastHit: {}, lastHeal: 0, watching: 0 };
+    ws.ctx = { kind: 'br', room, p, userId: u.id };
+    const others = room.humans().map((o) => ({ id: o.id, n: o.nick, skin: o.skin, pid: o.pid, ver: o.ver }));
+    send(ws, { t: 'welcome', id: p.id, players: others, cd: room.cdTimer ? Math.max(0, room.cdEnd - Date.now()) : 0, you: { ver, owner: false } });
+    room.add(p);
+    room.broadcast({ t: 'joined', id: p.id, n: p.nick, skin: p.skin, pid: p.pid, ver }, p);
+  }
 
-const wss = new WebSocketServer({ server });
+  function watchers(room, target) {
+    const l = room.humans().filter((x) => x.watching === target.id).map((x) => ({ n: x.nick }));
+    send(target.ws, { t: 'watchers', l });
+  }
 
-wss.on('connection', (ws) => {
-  let room = null, me = null;
-
-  ws.on('message', async (raw) => {
-    let msg; try { msg = JSON.parse(raw); } catch { return; }
-
-    if (msg.t === 'join') {
-      try {
-        // Valida o usuário/sessão no Supabase antes de deixar entrar na sala.
-        const sessionId = await rpc('fm_server_session', { p_secret: SERVER_SECRET, p_user: msg.userId, p_mode: msg.mode });
-        room = findOrCreateRoom(msg.mode);
-        me = room.addPlayer(ws, { userId: msg.userId, nick: msg.nick, isBot: false });
-        me.session = sessionId;
-        ws.send(JSON.stringify({ t: 'joined', roomId: room.id, you: msg.userId }));
-      } catch (e) {
-        ws.send(JSON.stringify({ t: 'error', msg: 'não autorizado' }));
-        ws.close();
+  function onBR(ws, m) {
+    const { room, p } = ws.ctx;
+    switch (m.t) {
+      case 's': {
+        const x = +m.x, y = +m.y, z = +m.z;
+        if (![x, y, z].every((v) => Number.isFinite(v) && Math.abs(v) < 5000)) return;
+        p.x = x; p.y = y; p.z = z;
+        room.broadcast({ t: 's', id: p.id, x, y, z, r: num(+m.r, -10, 10), a: int(m.a, 0, 15), w: int(m.w, -1, 99, -1), cy: num(+m.cy, -10, 10), cp: num(+m.cp, -10, 10) }, p);
+        break;
       }
-      return;
+      case 'shot': {
+        if (!Array.isArray(m.o) || !Array.isArray(m.d) || m.o.length !== 3 || m.d.length !== 3) return;
+        const o = m.o.map((v) => num(+v, -5000, 5000)), d = m.d.map((v) => num(+v, -5000, 5000));
+        room.broadcast({ t: 'shot', id: p.id, w: int(m.w, -1, 99, -1), o, d }, p);
+        break;
+      }
+      case 'hit': room.hit(p, m); break;
+      case 'dead': room.eliminate(p, 0); break;
+      case 'loot': room.loot(p, m); break;
+      case 'armor': p.vest = m.v ? 1 : 0; p.helm = m.h ? 1 : 0; break;
+      case 'heal': {
+        const now = Date.now();
+        if (p.alive && now - p.lastHeal > 2500) { p.lastHeal = now; p.hp = Math.min(HP_MAX, p.hp + int(m.v, 0, 100)); }
+        break;
+      }
+      case 'em': room.broadcast({ t: 'em', id: p.id, e: int(m.e, -1, 99, -1) }, p); break;
+      case 'i': room.broadcast({ t: 'i', x: num(+m.x, -5000, 5000), z: num(+m.z, -5000, 5000), y: num(+m.y, -20, 20), b: int(m.b, 0, 1e9) }, p); break;
+      case 'take': {
+        if (room.phase !== 'play' || !p.alive) return;
+        const id = int(m.id, 0, 1e9, -1);
+        if (id < 0 || room.taken.has(id)) return;
+        room.taken.add(id);
+        room.all({ t: 'took', id, by: p.id });
+        break;
+      }
+      case 'drop': {
+        if (room.phase !== 'play' || !p.alive) return;
+        const pid = nextPid++;
+        room.all({ t: 'drop', k: String(m.k || '').slice(0, 12), i: int(m.i, -1, 99, -1), n: int(m.n, 0, 999), am: int(m.am, 0, 999),
+          x: num(+m.x, -5000, 5000), z: num(+m.z, -5000, 5000), y: num(+m.y, -20, 200), pid });
+        break;
+      }
+      case 'ctake': {
+        const c = room.crates.get(int(m.pid, 0, 1e9, -1));
+        if (!c || room.phase !== 'play' || !p.alive || !Array.isArray(m.items)) return;
+        const got = [];
+        for (const it of m.items.slice(0, 12)) {
+          const k = `${String(it.k).slice(0, 8)}:${int(it.i, -1, 99, -1)}:${int(it.n, 0, 999)}`;
+          if (c.claimed.has(k)) continue;
+          c.claimed.add(k);
+          got.push({ k: String(it.k).slice(0, 8), i: int(it.i, -1, 99, -1), n: int(it.n, 0, 999) });
+        }
+        room.all({ t: 'ctook', pid: int(m.pid, 0, 1e9), by: p.id, got });
+        break;
+      }
+      case 'watch': {
+        const prev = room.players.get(p.watching);
+        p.watching = int(m.id, 0, 1e9);
+        if (prev) watchers(room, prev);
+        const tg = room.players.get(p.watching);
+        if (tg) watchers(room, tg);
+        break;
+      }
+      case 'react': {
+        const tg = room.players.get(p.watching);
+        if (tg) send(tg.ws, { t: 'react', e: int(m.e, 0, 3), n: p.nick });
+        break;
+      }
+      case 'cr_start': send(ws, { t: 'cr_err' }); break;   // salas personalizadas: etapa do social
+      default: break;
     }
-    if (!room || !me) return;
+  }
 
-    if (msg.t === 'pos') {
-      // sincroniza posição (sem confiar em velocidade absurda)
-      const dt = (Date.now() - me.lastInput) / 1000 || 0.05;
-      const dist = Math.hypot((msg.x ?? me.x) - me.x, (msg.z ?? me.z) - me.z);
-      const maxDist = 20 * dt; // limite de velocidade plausível
-      if (dist <= maxDist + 2) { me.x = msg.x; me.y = msg.y; me.z = msg.z; }
-      me.lastInput = Date.now();
-      room.broadcast({ t: 'pos', id: me.userId, x: me.x, y: me.y, z: me.z });
-    } else if (msg.t === 'shot') {
-      const target = [...room.players.values()].find(p => p.userId === msg.targetId);
-      if (target) room.applyDamage(me, target, WEAPON_DPS.default, !!msg.headshot);
-    }
+  // ===== 1v1 =====
+  const q1Remove = (ws) => { const i = q1.findIndex((x) => x.ws === ws); if (i >= 0) q1.splice(i, 1); };
+  const q1Count = () => q1.forEach((x) => send(x.ws, { t: 'q1n', n: q1.length }));
+  function onQ1Join(ws) {
+    q1Remove(ws);
+    ws.ctx = { kind: 'q1', opp: null };
+    const other = q1.shift();
+    if (other && other.ws.readyState === 1) {
+      other.ws.ctx.opp = ws; ws.ctx.opp = other.ws;
+      send(other.ws, { t: 'q1p', host: true });
+      send(ws, { t: 'q1p', host: false });
+    } else q1.push({ ws });
+    q1Count();
+  }
+  function q1Leave(ws) {
+    q1Remove(ws);
+    const opp = ws.ctx && ws.ctx.opp;
+    if (opp) { send(opp, { t: 'q1x' }); if (opp.ctx) opp.ctx.opp = null; ws.ctx.opp = null; }
+    q1Count();
+  }
+
+  // ===== conexoes =====
+  const server = http.createServer((req, res) => {
+    if (req.url === '/healthz') { res.writeHead(200); return res.end('ok'); }
+    res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('Fire Max server online');
+  });
+  const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 });
+
+  wss.on('connection', (ws) => {
+    ws.isAlive = true; ws.ctx = null; ws.cnt = 0; ws.strikes = 0;
+    ws.on('pong', () => { ws.isAlive = true; });
+    const joinTimer = setTimeout(() => { if (!ws.ctx) ws.close(); }, O.joinTimeoutMs);
+    const rate = setInterval(() => { ws.strikes = ws.cnt > O.msgPerSec ? ws.strikes + 1 : 0; ws.cnt = 0; if (ws.strikes >= 3) ws.close(); }, 1000);
+
+    ws.on('message', (raw) => {
+      ws.cnt++;
+      let m; try { m = JSON.parse(raw); } catch (e) { return; }
+      if (!m || typeof m.t !== 'string') return;
+      try {
+        if (!ws.ctx) {
+          if (m.t === 'join') { ws.ctx = { kind: 'pending' }; joinBR(ws, m).catch(() => { send(ws, { t: 'kicked' }); ws.close(); }); }
+          else if (m.t === 'q1') onQ1Join(ws);
+          else if (m.t === 'cs_join') send(ws, { t: 'cs_fail', why: 'indisponivel' });
+          return;
+        }
+        if (ws.ctx.kind === 'br') onBR(ws, m);
+        else if (ws.ctx.kind === 'q1') {
+          if (m.t === 'm' && ws.ctx.opp) send(ws.ctx.opp, { t: 'm', p: m.p });
+          else if (m.t === 'q1c') q1Leave(ws);
+        }
+      } catch (e) { console.error('erro msg', m.t, e.message); }
+    });
+
+    ws.on('close', () => {
+      clearTimeout(joinTimer); clearInterval(rate);
+      if (!ws.ctx) return;
+      if (ws.ctx.kind === 'br') {
+        const { room, p, userId } = ws.ctx;
+        if (userConn.get(userId) === ws) userConn.delete(userId);
+        if (room.phase === 'play' && p.alive) room.eliminate(p, 0);
+        room.remove(p);
+      } else if (ws.ctx.kind === 'q1') q1Leave(ws);
+    });
+    ws.on('error', () => {});
   });
 
-  ws.on('close', () => {
-    if (room && me) {
-      me.alive = false;
-      room.players.delete(ws);
-      room.broadcast({ t: 'leave', id: me.userId });
-      room.checkEnd();
-    }
-  });
-});
+  const beat = setInterval(() => {
+    wss.clients.forEach((ws) => { if (!ws.isAlive) return ws.terminate(); ws.isAlive = false; try { ws.ping(); } catch (e) { /* ok */ } });
+  }, 25000);
+  wss.on('close', () => clearInterval(beat));
 
-server.listen(PORT, () => console.log(`Fire Max server ouvindo na porta ${PORT}`));
+  return { server, wss, rooms, close: () => { clearInterval(beat); wss.clients.forEach((c) => c.terminate()); rooms.forEach((r) => clearTimeout(r.cdTimer)); server.close(); } };
+}
+
+module.exports = { createServer, realDeps, WP };
+
+if (require.main === module) {
+  const need = ['SUPABASE_URL', 'SUPABASE_ANON_KEY', 'FM_SERVER_SECRET'].filter((k) => !process.env[k]);
+  if (need.length) { console.error('Faltam variaveis de ambiente: ' + need.join(', ')); process.exit(1); }
+  const PORT = process.env.PORT || 10000;
+  const app = createServer(realDeps(process.env));
+  app.server.listen(PORT, () => console.log(`Fire Max server ouvindo na porta ${PORT}`));
+}
