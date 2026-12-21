@@ -20,6 +20,15 @@ const WP = [
   { n: 'AC80',     dmg: 95,  hd: 200, pel: 1, rate: 1.1,   range: 100 },
 ];
 
+// ---------- regras do jogo espelhadas (mochila, zona, movimento) ----------
+const MAG = [30, 7, 5, 32, 5, 30, 30, 15, 6];            // pente por arma
+const RES = [270, 63, 35, 256, 25, 240, 240, 90, 30];    // reserva maxima por arma
+const AMP = [30, 14, 10, 32, 5, 30, 30, 15, 6];          // municao por pacote
+const AW = [0.4, 1, 2, 0.4, 2, 0.4, 0.4, 0.5, 2];       // peso da municao
+const BAGCAP = 400;
+const MAP_ITEMS = 5000;                                   // ids de itens do mapa (os do servidor comecam em 1.000.000)
+const ZONE_R = [125, 75, 48, 28, 14, 4];
+const V_H = 16, V_UP = 14, V_DOWN = 60, POS_SLACK = 4;    // limites de movimento (m/s e folga em m)
 const HP_MAX = 200;
 const BR_MAX = 20;
 const SQ_MAX = 4;
@@ -59,6 +68,16 @@ function realDeps(env) {
     profile: (userId) => rpc('fm_server_profile', { p_secret: FM_SERVER_SECRET, p_user: userId }),
     // perfil + roupa + guilda + amigos (squad/chat)
     social: (userId) => rpc('fm_server_social', { p_secret: FM_SERVER_SECRET, p_user: userId }),
+    // resultado da partida decidido pelo servidor: acha a sessao aberta pelo jogo (match_begin) e fecha com os numeros do servidor.
+    // So liga com FM_SERVER_MATCH=1 (depois de aplicar a migracao no banco).
+    matchEnd: env.FM_SERVER_MATCH === '1'
+      ? async (userId, r) => {
+          const sid = await rpc('fm_server_session', { p_secret: FM_SERVER_SECRET, p_user: userId, p_mode: r.mode });
+          if (!sid) return null;                           // jogador sem sessao (offline/sem login): nada a fechar
+          return rpc('fm_server_result', { p_secret: FM_SERVER_SECRET, p_user: userId, p_session: sid, p_mode: r.mode, p_placement: r.placement,
+            p_won: r.won, p_kills: r.kills, p_damage: r.damage, p_headshots: r.headshots, p_total: r.total });
+        }
+      : null,
   };
 }
 
@@ -103,6 +122,16 @@ function createServer(deps, opts = {}) {
     }
     afterElim() { /* sobrescrito */ }
 
+    // manda o resultado do jogador ao banco (uma vez so). Falha de rede so entra no log.
+    report(p, r) {
+      if (p.reported || !deps.matchEnd) return;
+      p.reported = true;
+      Promise.resolve().then(() => deps.matchEnd(p.userId, r)).catch((e) => console.error('matchEnd', p.userId, e && e.message));
+    }
+
+    // analise estatistica: nao bane sozinha, so registra para voce revisar
+    suspect(p, why) { if (!p.warned) { p.warned = true; console.warn(`suspeito (${why}): ${p.nick} [${p.userId}] hits=${p.hits} hs=${p.hsHits} mov=${p.flags}`); } }
+
     hit(att, m) {
       if (this.phase !== 'play' || !att.alive) return;
       const tgt = this.players.get(int(m.id, 0, 1e9));
@@ -112,18 +141,47 @@ function createServer(deps, opts = {}) {
       const n = int(m.n, 0, 8), hn = int(m.hn, 0, 8);
       if (n + hn < 1 || n + hn > w.pel) return;
       const now = Date.now();
+      const wi = int(m.w, -1, 99, -1);
+      const st = att.shotT[wi] || (att.shotT[wi] = { t: 0, n: 0 });
+      if (now - st.t < 60) { if (++st.n > 4) return; }                                 // mesmo disparo atingindo varios alvos
+      else if (now - st.t < w.rate * 1000 * 0.6) return;                               // cadencia global impossivel
+      else { st.t = now; st.n = 1; }
       const key = `${tgt.id}:${m.w}`;
       if (att.lastHit[key] && now - att.lastHit[key] < w.rate * 1000 * 0.6) return;   // cadencia impossivel
       att.lastHit[key] = now;
       const dist = Math.hypot(att.x - tgt.x, att.y - tgt.y, att.z - tgt.z);
       if (dist > w.range * 1.5 + 12) return;                                          // longe demais pra essa arma
-      const raw = n * w.dmg + hn * w.hd;
-      const d = Math.max(1, Math.round(raw * (1 - 0.3 * (tgt.vest ? 1 : 0))));
-      tgt.hp = Math.max(0, tgt.hp - d);
-      tgt.lastDmg = { by: att.id, t: now };
-      att.damage += d; if (hn > 0) att.headshots += hn;
-      this.all({ t: 'dmg', id: tgt.id, d, hp: tgt.hp, by: att.id, hs: hn > 0 });
-      if (tgt.hp <= 0) this.eliminate(tgt);
+      // o cliente manda 'hit' antes do 'shot' do mesmo disparo: guarda e resolve quando o rastro chegar
+      att.pending.push({ tgt, wi, n, hn, t: now });
+      if (att.pending.length > 8) att.pending.shift();
+    }
+
+    // chega o 'shot' (origem o, ponto de impacto d): confere se o rastro realmente acabou no alvo
+    resolveShot(att, wi, o, d) {
+      const list = att.pending; att.pending = [];
+      const now = Date.now();
+      const w = WP[wi];
+      if (!list.length || !w) return;
+      if (Math.hypot(o[0] - att.x, o[2] - att.z) > 6) return;                       // origem do tiro longe de onde o jogador esta
+      for (const h of list) {
+        if (h.wi !== wi || now - h.t > 400 || !h.tgt.alive) continue;
+        const tgt = h.tgt;
+        if (w.pel === 1) {                                                          // arma de 1 projetil: o impacto tem que estar no corpo do alvo
+          const dh = Math.hypot(d[0] - tgt.x, d[2] - tgt.z);
+          if (dh > 2.5 || d[1] < tgt.y - 1 || d[1] > tgt.y + 3) continue;
+        } else {                                                                     // espingarda: o ultimo chumbo pode ter errado; confere so o alcance real da origem
+          if (Math.hypot(o[0] - tgt.x, o[1] - tgt.y, o[2] - tgt.z) > w.range * 1.5 + 6) continue;
+        }
+        const raw = h.n * w.dmg + h.hn * w.hd;
+        const dmg = Math.max(1, Math.round(raw * (1 - 0.3 * (tgt.vest ? 1 : 0))));
+        tgt.hp = Math.max(0, tgt.hp - dmg);
+        tgt.lastDmg = { by: att.id, t: now };
+        att.damage += dmg; if (h.hn > 0) att.headshots += h.hn;
+        att.hits += h.n + h.hn; att.hsHits += h.hn;
+        if (att.hits >= 30 && att.hsHits / att.hits > 0.8) this.suspect(att, 'headshots demais');
+        this.all({ t: 'dmg', id: tgt.id, d: dmg, hp: tgt.hp, by: att.id, hs: h.hn > 0 });
+        if (tgt.hp <= 0) this.eliminate(tgt);
+      }
     }
   }
 
@@ -131,7 +189,9 @@ function createServer(deps, opts = {}) {
     const skin = m && m.skin && typeof m.skin === 'object' && JSON.stringify(m.skin).length < 2000 ? m.skin : null;
     const ver = VER.includes(prof.verified) ? prof.verified : null;
     return { id: nextId++, ws, userId, pid: prof.player_id || null, nick: String(prof.nick || (m && m.n) || 'Jogador').slice(0, 20), skin, ver,
-      x: 0, y: 0, z: 0, hp: HP_MAX, alive: true, kills: 0, damage: 0, headshots: 0, vest: 0, helm: 0, lastHit: {}, lastHeal: 0, watching: 0 };
+      x: 0, y: 0, z: 0, hp: HP_MAX, alive: true, kills: 0, damage: 0, headshots: 0, vest: 0, helm: 0, lastHit: {}, lastHeal: 0, watching: 0,
+      held: 0, heals: 0, lastTake: 0, lastDrop: 0, hasPos: false, sT: 0, shotT: {}, flags: 0,
+      pending: [], hits: 0, hsHits: 0, reported: false, warned: false };
   };
 
   // ===== Battle Royale =====
@@ -139,7 +199,7 @@ function createServer(deps, opts = {}) {
     constructor(priv) {
       super();
       this.priv = priv || null;    // { code, host:userId } em salas personalizadas
-      this.taken = new Set(); this.crates = new Map(); this.cdTimer = null; this.cdEnd = 0; this.seed = 0;
+      this.taken = new Set(); this.crates = new Map(); this.drops = new Map(); this.cdTimer = null; this.cdEnd = 0; this.seed = 0; this.zoneTimer = null;
     }
     startCountdown(ms) {
       clearTimeout(this.cdTimer);
@@ -152,7 +212,40 @@ function createServer(deps, opts = {}) {
       this.phase = 'play'; clearTimeout(this.cdTimer);
       this.seed = 1 + Math.floor(Math.random() * 2147483000);
       this.startedAt = Date.now();
+      this.startCount = this.players.size;
+      for (const p of this.players.values()) p.hasPos = false;      // o aviao/queda reposiciona todo mundo
+      this.zoneTimer = setInterval(() => this.zoneTick(), 1000);
       this.all({ t: 'start', seed: this.seed });
+    }
+    // colocacao entre os jogadores reais: quem morre agora fica na posicao (vivos + 1); o ultimo vivo vence
+    afterElim(victim) {
+      if (this.phase !== 'play' || this.startCount < 2) return;
+      const alive = this.humans().filter((x) => x.alive);
+      // o banco pontua por posicao numa sala de 10: reescala (numa sala de 2, o 2o nao pode contar como 'top 3')
+      const res = (p, placement, won) => ({ mode: 'br', kills: p.kills, placement: won ? 1 : Math.max(2, Math.ceil(placement * 10 / this.startCount)), won, damage: p.damage, headshots: p.headshots, total: this.startCount });
+      if (Date.now() - this.startedAt < 45000) return;                 // partida relampago (combinada entre contas) nao vale ranking
+      this.report(victim, res(victim, alive.length + 1, false));
+      if (alive.length === 1) this.report(alive[0], res(alive[0], 1, true));
+    }
+    // mesma formula da zona do jogo (centro e raio saem da semente e do tempo)
+    zone() {
+      const s = Math.abs(this.seed) | 0;
+      const t = Math.max(0, (Date.now() - this.startedAt) / 1000 - 12);
+      const n = Math.min(5, (t / 45) | 0), f = n < 5 ? Math.max(0, ((t % 45) - 30) / 15) : 0;
+      const r = ZONE_R[n] + ((ZONE_R[n + 1] === undefined ? 4 : ZONE_R[n + 1]) - ZONE_R[n]) * f, q = Math.min(1, n + f);
+      return { n, r, cx: ((s % 50) - 25) * q, cz: (((s >> 6) % 50) - 25) * q };
+    }
+    // dano da zona decidido aqui: quem trapaceia ignorando a zona no cliente ainda morre no servidor
+    zoneTick() {
+      if (this.phase !== 'play') return;
+      const { n, r, cx, cz } = this.zone();
+      for (const p of [...this.players.values()]) {
+        if (!p.alive || !p.hasPos) continue;
+        if (Math.hypot(p.x - cx, p.z - cz) <= r) continue;
+        p.hp = Math.max(0, p.hp - (3 + n * 2));
+        this.all({ t: 'dmg', id: p.id, d: 0, hp: p.hp, by: 0, hs: false });   // d:0 so atualiza a vida; o cliente ja aplica o dano da zona sozinho
+        if (p.hp <= 0) this.eliminate(p);
+      }
     }
     add(p) {
       this.players.set(p.id, p);
@@ -168,18 +261,46 @@ function createServer(deps, opts = {}) {
       if (p.alive && this.phase === 'play') { p.alive = false; }
       this.broadcast({ t: 'left', id: p.id });
       if (this.players.size === 0) {
-        clearTimeout(this.cdTimer); rooms.delete(this);
+        clearTimeout(this.cdTimer); clearInterval(this.zoneTimer); rooms.delete(this);
         if (this.priv) privRooms.delete(this.priv.code);
       }
     }
     loot(p, m) {
       if (p.alive || p.crated || this.phase !== 'play') return;
       p.crated = true;
-      const w = (Array.isArray(m.w) ? m.w : []).slice(0, 2).map((x) => ({ i: int(x && x.i, -1, 99, -1), am: int(x && x.am, 0, 999) }));
-      const res = (Array.isArray(m.res) ? m.res : []).slice(0, 8).map((x) => int(x, 0, 9999));
+      // limpa o que o cliente diz que tinha: pente <= pente da arma, reserva <= limite da arma e da mochila
+      const w = [];
+      for (const x of (Array.isArray(m.w) ? m.w : []).slice(0, 2)) {
+        const i = int(x && x.i, -1, 99, -1);
+        if (i < 0 || i >= WP.length || w.some((y) => y.i === i)) w.push({ i: -1, am: 0 });
+        else w.push({ i, am: int(x && x.am, 0, MAG[i]) });
+      }
+      const res = [];
+      let weight = 0;
+      for (let i = 0; i < WP.length; i++) {
+        const raw = Array.isArray(m.res) ? int(m.res[i], 0, 9999) : 0;
+        const n = Math.max(0, Math.min(raw, RES[i], Math.floor((BAGCAP - weight) / AW[i])));
+        weight += n * AW[i]; res.push(n);
+      }
+      let kit = int(m.kit, 0, 5), ice = int(m.ice, 0, 5);
+      let vest = m.vest ? 1 : 0, helm = m.helm ? 1 : 0;
+      // orcamento de itens: cada arma, pacote de municao, kit, gelo e peca de armadura precisa ter sido pego antes
+      const units = () => w.filter((x) => x.i >= 0).length + res.reduce((a, n, i) => a + Math.ceil(n / AMP[i]), 0) + kit + ice + vest + helm;
+      const budget = p.held + p.kills;
+      while (units() > budget) {                       // corta o excesso, do menos para o mais importante
+        if (helm) helm = 0;
+        else if (vest) vest = 0;
+        else if (ice > 0) ice--;
+        else if (kit > 0) kit--;
+        else {
+          const i = res.findIndex((n) => n > 0);
+          if (i >= 0) res[i] = Math.max(0, res[i] - AMP[i]);
+          else { const k = w.findLastIndex((x) => x.i >= 0); if (k < 0) break; w[k] = { i: -1, am: 0 }; }
+        }
+      }
       const pid = nextPid++;
-      this.crates.set(pid, { claimed: new Set() });
-      this.all({ t: 'crate', x: p.x, z: p.z, y: p.y, w, res, kit: int(m.kit, 0, 5), ice: int(m.ice, 0, 99), vest: m.vest ? 1 : 0, helm: m.helm ? 1 : 0, pid, by: p.id });
+      this.crates.set(pid, { w: w.map((x) => x.i), res: res.slice(), kit, ice, vest, helm });
+      this.all({ t: 'crate', x: p.x, z: p.z, y: p.y, w, res, kit, ice, vest, helm, pid, by: p.id });
     }
   }
 
@@ -231,22 +352,37 @@ function createServer(deps, opts = {}) {
       case 's': {
         const x = +m.x, y = +m.y, z = +m.z;
         if (![x, y, z].every((v) => Number.isFinite(v) && Math.abs(v) < 5000)) return;
-        p.x = x; p.y = y; p.z = z;
+        const now = Date.now();
+        if (room.phase === 'play' && p.hasPos && p.alive) {
+          // so confere durante a partida; usa o tempo desde a ultima posicao ACEITA (assim lag nao pune ninguem)
+          const dt = Math.max(0.05, (now - p.sT) / 1000);
+          const dh = Math.hypot(x - p.x, z - p.z), dy = y - p.y;
+          if (dh > V_H * dt + POS_SLACK || dy > V_UP * dt + POS_SLACK || -dy > V_DOWN * dt + POS_SLACK) { if (++p.flags >= 20) room.suspect(p, 'movimento impossivel'); return; }
+        }
+        p.x = x; p.y = y; p.z = z; p.hasPos = true; p.sT = now;
         room.broadcast({ t: 's', id: p.id, x, y, z, r: num(+m.r, -10, 10), a: int(m.a, 0, 15), w: int(m.w, -1, 99, -1), cy: num(+m.cy, -10, 10), cp: num(+m.cp, -10, 10) }, p);
         break;
       }
       case 'shot': {
         if (!Array.isArray(m.o) || !Array.isArray(m.d) || m.o.length !== 3 || m.d.length !== 3) return;
         const o = m.o.map((v) => num(+v, -5000, 5000)), d = m.d.map((v) => num(+v, -5000, 5000));
-        room.broadcast({ t: 'shot', id: p.id, w: int(m.w, -1, 99, -1), o, d }, p);
+        const wsh = int(m.w, -1, 99, -1);
+        room.broadcast({ t: 'shot', id: p.id, w: wsh, o, d }, p);
+        room.resolveShot(p, wsh, o, d);
         break;
       }
       case 'hit': room.hit(p, m); break;
       case 'dead': if (room.phase === 'play') room.eliminate(p); break;
-      case 'armor': p.vest = m.v ? 1 : 0; p.helm = m.h ? 1 : 0; break;
+      case 'armor': {
+        let v = m.v ? 1 : 0, h = m.h ? 1 : 0;
+        if (!room.isCS) { while (v + h > p.held) { if (h) h = 0; else v = 0; } }   // no BR a armadura vem de itens pegos
+        p.vest = v; p.helm = h;
+        break;
+      }
       case 'heal': {
         const now = Date.now();
-        if (p.alive && now - p.lastHeal > 2500) { p.lastHeal = now; p.hp = Math.min(HP_MAX, p.hp + int(m.v, 0, 100)); }
+        // kits possiveis = itens pegos + abates (cada abate da 1 kit) + 1 de folga; o uso leva 4s no cliente
+        if (p.alive && now - p.lastHeal > 3500 && p.heals < p.held + p.kills + 1) { p.lastHeal = now; p.heals++; p.hp = Math.min(HP_MAX, p.hp + Math.min(100, int(m.v, 0, 100))); }
         break;
       }
       case 'em': room.broadcast({ t: 'em', id: p.id, e: int(m.e, -1, 99, -1) }, p); break;
@@ -278,29 +414,50 @@ function createServer(deps, opts = {}) {
       case 'take': {
         if (room.phase !== 'play' || !p.alive) return;
         const id = int(m.id, 0, 1e9, -1);
-        if (id < 0 || room.taken.has(id)) return;
+        const now = Date.now();
+        if (id < 0 || room.taken.has(id) || now - p.lastTake < 120 || p.held >= 60) return;
+        const dr = room.drops.get(id);
+        if (dr) room.drops.delete(id);
+        else if (id >= MAP_ITEMS) return;                    // id que nao existe no mapa nem foi dropado
+        p.lastTake = now;
         room.taken.add(id);
+        p.held++;
         room.all({ t: 'took', id, by: p.id });
         break;
       }
       case 'drop': {
         if (room.phase !== 'play' || !p.alive) return;
+        const now = Date.now();
+        if (p.held < 1 || now - p.lastDrop < 150) return;   // so larga o que pegou antes
+        const k = String(m.k || '');
+        if (!['w', 'am', 'kit', 'ice', 'vest', 'helm'].includes(k)) return;
+        const i = int(m.i, -1, 99, -1);
+        if ((k === 'w' || k === 'am') && (i < 0 || i >= WP.length)) return;
+        const n = k === 'am' ? int(m.n, 1, AMP[i]) : k === 'kit' || k === 'ice' ? 1 : 0;
+        const am = k === 'w' ? int(m.am, 0, MAG[i]) : 0;
+        p.lastDrop = now; p.held--;
         const pid = nextPid++;
-        room.all({ t: 'drop', k: String(m.k || '').slice(0, 12), i: int(m.i, -1, 99, -1), n: int(m.n, 0, 999), am: int(m.am, 0, 999),
+        room.drops.set(pid, { k, i, n, am });
+        room.all({ t: 'drop', k, i, n, am,
           x: num(+m.x, -5000, 5000), z: num(+m.z, -5000, 5000), y: num(+m.y, -20, 200), pid });
         break;
       }
       case 'ctake': {
-        const c = room.crates.get(int(m.pid, 0, 1e9, -1));
+        const pid = int(m.pid, 0, 1e9, -1);
+        const c = room.crates.get(pid);
         if (!c || room.phase !== 'play' || !p.alive || !Array.isArray(m.items)) return;
         const got = [];
         for (const it of m.items.slice(0, 12)) {
-          const k = `${String(it.k).slice(0, 8)}:${int(it.i, -1, 99, -1)}:${int(it.n, 0, 999)}`;
-          if (c.claimed.has(k)) continue;
-          c.claimed.add(k);
-          got.push({ k: String(it.k).slice(0, 8), i: int(it.i, -1, 99, -1), n: int(it.n, 0, 999) });
+          const k = String(it && it.k).slice(0, 8);
+          const i = int(it && it.i, -1, 99, -1);
+          if (k === 'w') { if (c.w[i] === undefined || c.w[i] < 0) continue; c.w[i] = -1; got.push({ k, i, n: 1 }); }
+          else if (k === 'r') { const n = Math.min(int(it.n, 0, 999), c.res[i] || 0); if (n < 1) continue; c.res[i] -= n; got.push({ k, i, n }); }
+          else if (k === 'kit' || k === 'ice') { const n = Math.min(int(it.n, 0, 999), c[k]); if (n < 1) continue; c[k] -= n; got.push({ k, i: -1, n }); }
+          else if (k === 'vest' || k === 'helm') { if (!c[k]) continue; c[k] = 0; got.push({ k, i: -1, n: 1 }); }
         }
-        room.all({ t: 'ctook', pid: int(m.pid, 0, 1e9), by: p.id, got });
+        if (!got.length) return;
+        p.held += got.length;
+        room.all({ t: 'ctook', pid, by: p.id, got });
         break;
       }
       default: break;
@@ -333,7 +490,7 @@ function createServer(deps, opts = {}) {
     nextRound() {
       if (this.over) return;
       this.round++; this.phase = 'buy';
-      for (const p of this.humans()) { p.alive = true; p.hp = HP_MAX; p.lastDmg = null; }
+      for (const p of this.humans()) { p.alive = true; p.hp = HP_MAX; p.lastDmg = null; p.hasPos = false; }
       this.all({ t: 'cs_round', n: this.round, score: this.score.slice() });
       this.later(6000, () => this.live());
     }
@@ -366,10 +523,12 @@ function createServer(deps, opts = {}) {
       if (this.over) return;
       this.over = true; this.phase = 'done'; this.clearTimers();
       this.all({ t: 'cs_end', w, score: this.score.slice() });
+      for (const p of this.humans()) { const won = w >= 0 && p.team === w; this.report(p, { mode: 'cs', kills: p.kills, placement: won ? 1 : 2, won, damage: p.damage, headshots: p.headshots, total: 2 }); }
       setTimeout(() => csMatches.delete(this), 30000);
     }
     remove(p) {
       if (!this.players.delete(p.id)) return;
+      if (!this.over) this.report(p, { mode: 'cs', kills: p.kills, placement: 2, won: false, damage: p.damage, headshots: p.headshots, total: 2 });   // saiu no meio: conta como derrota
       if (p.alive) { p.alive = false; this.all({ t: 'kill', id: p.id, by: 0 }); }
       this.broadcast({ t: 'left', id: p.id });
       if (this.over) { if (this.players.size === 0) csMatches.delete(this); return; }
@@ -761,11 +920,11 @@ function createServer(deps, opts = {}) {
     wss.clients.forEach((ws) => { if (!ws.isAlive) return ws.terminate(); ws.isAlive = false; try { ws.ping(); } catch (e) { /* ok */ } });
     const now = Date.now();
     for (const [k, t] of invites) if (now - t > 70000) invites.delete(k);
-    csTryMatch();
+    try { csTryMatch(); } catch (e) { console.error('erro csTryMatch', e && e.message); }
   }, 5000);
   wss.on('close', () => clearInterval(beat));
 
-  return { server, wss, rooms, close: () => { clearInterval(beat); wss.clients.forEach((c) => c.terminate()); rooms.forEach((r) => clearTimeout(r.cdTimer)); csMatches.forEach((x) => x.clearTimers()); server.close(); } };
+  return { server, wss, rooms, close: () => { clearInterval(beat); wss.clients.forEach((c) => c.terminate()); rooms.forEach((r) => { clearTimeout(r.cdTimer); clearInterval(r.zoneTimer); }); csMatches.forEach((x) => x.clearTimers()); server.close(); } };
 }
 
 module.exports = { createServer, realDeps, WP };
@@ -775,5 +934,27 @@ if (require.main === module) {
   if (need.length) { console.error('Faltam variaveis de ambiente: ' + need.join(', ')); process.exit(1); }
   const PORT = process.env.PORT || 10000;
   const app = createServer(realDeps(process.env));
+
+  // Um erro solto (ex.: dentro de um timer) so e registrado; nao derruba o servidor com todo mundo jogando.
+  process.on('uncaughtException', (e) => console.error('uncaughtException:', e && e.stack ? e.stack : e));
+  process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.stack ? e.stack : e));
+
+  // A Render manda SIGTERM a cada deploy/reinicio. Em vez de cortar as conexoes de repente,
+  // para de aceitar gente nova, fecha os sockets com codigo 1012 (servico reiniciando) e sai em poucos segundos.
+  let desligando = false;
+  const desligar = (sig) => {
+    if (desligando) return;
+    desligando = true;
+    console.log(`${sig}: encerrando com calma...`);
+    try { app.server.close(); } catch (e) { /* ja fechado */ }
+    app.wss.clients.forEach((ws) => { try { ws.close(1012, 'servidor reiniciando'); } catch (e) { /* ok */ } });
+    setTimeout(() => {
+      try { app.close(); } catch (e) { /* ok */ }
+      process.exit(0);
+    }, 4000);
+  };
+  process.on('SIGTERM', () => desligar('SIGTERM'));
+  process.on('SIGINT', () => desligar('SIGINT'));
+
   app.server.listen(PORT, () => console.log(`Fire Max server v3 ouvindo na porta ${PORT}`));
 }
